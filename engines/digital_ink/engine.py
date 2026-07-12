@@ -20,6 +20,7 @@ from engines.digital_ink.resampler import SpatialResampler
 from engines.digital_ink.spline import CatmullRomSpline
 from engines.digital_ink.brush import VelocityBrush
 from engines.digital_ink.renderer import InkRenderer
+from engines.digital_ink.point_filter import OneEuroFilter
 
 
 class DigitalInkEngine:
@@ -48,6 +49,14 @@ class DigitalInkEngine:
             width=width,
             height=height,
         )
+
+        # Compatibility API for callers that smooth points before building a
+        # stroke (for example the lightweight filter smoke test).
+        self.point_filter = OneEuroFilter()
+
+    def smooth_point(self, x, y):
+        """Return a smoothed integer point using the engine's input filter."""
+        return self.point_filter.filter(x, y)
 
     # ---------------------------------------------------------
 
@@ -153,6 +162,7 @@ class DigitalInkEngine:
     def clear(self):
 
         self.renderer.clear()
+        self.point_filter.reset()
 
     # ---------------------------------------------------------
 

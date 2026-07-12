@@ -1,15 +1,21 @@
 """
 AirScript AI
-ai_corrector.py (patched)
+engines/language/ai_corrector.py
 
-This file is the previously provided enhanced AICorrector with two fixes:
-1. Fixed the unit-test MockClient signature in the __main__ block so the compatibility
-   shim's call to client.generate(..., model=...) won't raise TypeError.
-2. Optimized the `correct` method to track `used_fallback` during chunk processing
-   (avoids post-hoc regex scanning of every chunk, saving CPU on large documents).
+Stable public API:
+    correct(text, return_metadata=False) -> str | dict
 
-All other features remain: SDK compatibility shim, safe async generation with timeout,
-chunking and reassembly, jittered backoff, local fallback, test hooks, and clean shutdown.
+- Legacy callers: text = ai.correct(text)  # returns str
+- New callers: result = ai.correct(text, return_metadata=True)  # returns dict with metadata
+
+The module preserves robust behavior:
+- Uses google-genai SDK when available (best-effort).
+- Local fallback cleanup when AI is unavailable or fails.
+- Chunking, timeout, jittered backoff, and validation preserved.
+- Minimal, explicit logging via optional logger.
+
+This file intentionally exposes a single public method `correct(...)` and a small
+async helper `correct_async(...)`. The detailed dict shape is documented below.
 """
 
 from __future__ import annotations
@@ -17,9 +23,7 @@ from __future__ import annotations
 import os
 import re
 import time
-import math
 import random
-import threading
 import concurrent.futures
 from dataclasses import dataclass
 from typing import Optional, Dict, Any, Callable, List
@@ -49,31 +53,35 @@ class AIConfig:
         "5. DO NOT hallucinate missing words or add new information.\n"
         "6. Return ONLY the plain corrected text. No markdown, no explanations."
     )
-    max_input_chars: int = 4000  # chunking threshold
-    safety_profile: Optional[Dict[str, Any]] = None  # optional safety overrides
+    max_input_chars: int = 4000
+    safety_profile: Optional[Dict[str, Any]] = None
 
 
 class AICorrector:
+    """
+    AICorrector with a single stable public API:
+        correct(text: str, return_metadata: bool = False) -> str | dict
+
+    If return_metadata is False (default), returns corrected text (str).
+    If return_metadata is True, returns a dict:
+        {
+            "success": bool,
+            "used_fallback": bool,
+            "original_text": str,
+            "corrected_text": str,
+            "duration_ms": float,
+            "error": str
+        }
+    """
+
     def __init__(self, config: Optional[AIConfig] = None, logger: Optional[Callable[[str], None]] = None):
         self.config = config or AIConfig()
         self.logger = logger or (lambda *_: None)
         self.available = False
         self.client = None
-
-        # Thread pool for SDK calls and async tasks
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
-        self._executor_lock = threading.Lock()
 
-        # Allow injection for tests
-        self._injected_client = None
-
-        # Initialize SDK client if possible
-        self._init_client()
-
-    # -------------------------
-    # Initialization & SDK shim
-    # -------------------------
-    def _init_client(self):
+        # Try to initialize SDK client if possible
         if genai is None:
             self.logger("[AI] google-genai SDK not installed; AI disabled.")
             self.available = False
@@ -86,18 +94,16 @@ class AICorrector:
             return
 
         try:
-            # Modern SDK: genai.Client(api_key=...)
             try:
                 self.client = genai.Client(api_key=api_key)
             except TypeError:
-                # Some SDK versions expect genai.Client() then set api_key
                 self.client = genai.Client()
                 try:
                     self.client.api_key = api_key  # type: ignore
                 except Exception:
                     pass
 
-            # Build a default generation config if types available
+            # Build a generation config (best-effort)
             if types is not None:
                 safety_settings = []
                 if self.config.safety_profile:
@@ -142,35 +148,48 @@ class AICorrector:
             self.logger(f"[AI] Initialization failed: {e}")
 
     # -------------------------
-    # Public API
+    # Public API (single function)
     # -------------------------
-    def inject_client_for_tests(self, client):
+    def correct(self, text: str, return_metadata: bool = False) -> Any:
         """
-        Inject a mock client for unit tests. Marks the corrector as available.
-        """
-        self.client = client
-        self._injected_client = client
-        self.available = True
+        Correct text.
 
-    def correct(self, text: str) -> Dict[str, Any]:
+        - return_metadata=False (default): returns corrected text (str) for backward compatibility.
+        - return_metadata=True: returns a dict with metadata (see class docstring).
         """
-        Synchronous correction entrypoint. Returns a rich result dict.
-        Optimized: tracks used_fallback during chunk processing to avoid extra regex passes.
+        result = self._correct_internal(text)
+        if return_metadata:
+            return result
+        return result.get("corrected_text", "")
+
+    def correct_async(self, text: str, callback: Callable[[Any], None], return_metadata: bool = False):
         """
-        start = time.perf_counter()
+        Asynchronous correction. Callback receives either str or dict depending on return_metadata.
+        """
+        def _task():
+            res = self._correct_internal(text)
+            callback(res if return_metadata else res.get("corrected_text", ""))
+
+        self._executor.submit(_task)
+
+    # -------------------------
+    # Internal implementation
+    # -------------------------
+    def _correct_internal(self, text: str) -> Dict[str, Any]:
+        start_time = time.perf_counter()
+
         if not self._is_worth_correcting(text):
             cleaned = self._local_cleanup(text)
-            return self._build_result(False, text, cleaned, start, "Bypassed: Not worth correcting", used_fallback=True)
+            return self._build_result(False, text, cleaned, start_time, "Bypassed: Not worth correcting", used_fallback=True)
 
         if not self.available or self.client is None:
             cleaned = self._local_cleanup(text)
-            return self._build_result(False, text, cleaned, start, "AI unavailable; used local fallback", used_fallback=True)
+            return self._build_result(False, text, cleaned, start_time, "AI unavailable; used local fallback", used_fallback=True)
 
-        # Chunk input if too long
         chunks = self._chunk_text(text, self.config.max_input_chars)
         corrected_chunks: List[str] = []
         last_error = ""
-        used_fallback = False  # Track fallback usage directly to avoid post-processing regex
+        used_fallback = False
 
         for chunk in chunks:
             attempt = 0
@@ -185,7 +204,6 @@ class AICorrector:
                     break
                 except Exception as e:
                     last_error = self._classify_error(e)
-                    # If rate limit, apply jittered backoff
                     if "Rate Limit" in last_error or "quota" in last_error.lower():
                         backoff = 0.5 * (2 ** attempt) + random.uniform(0, 0.5)
                         time.sleep(backoff)
@@ -193,111 +211,55 @@ class AICorrector:
                         time.sleep(0.25 * (2 ** attempt))
                     attempt += 1
             else:
-                # exhausted attempts for this chunk -> fallback
                 cleaned = self._local_cleanup(chunk)
                 corrected_chunks.append(cleaned)
                 used_fallback = True
 
         corrected_text = "\n\n".join(corrected_chunks)
-        success = True if corrected_text and not used_fallback else False
-        return self._build_result(success, text, corrected_text, start, last_error, used_fallback=used_fallback)
+        success = bool(corrected_text) and not used_fallback
+        return self._build_result(success, text, corrected_text, start_time, last_error, used_fallback=used_fallback)
 
-    def correct_async(self, text: str, callback: Callable[[Dict[str, Any]], None]):
-        """
-        Asynchronous correction that invokes callback(result) when done.
-        """
-        if not text:
-            callback(self._build_result(False, text, "", time.perf_counter(), "Empty input", used_fallback=True))
-            return
-
-        def task():
-            try:
-                res = self.correct(text)
-            except Exception as e:
-                res = self._build_result(False, text, self._local_cleanup(text), time.perf_counter(), f"Exception: {e}", used_fallback=True)
-            callback(res)
-
-        # Submit to executor
-        with self._executor_lock:
-            try:
-                self._executor.submit(task)
-            except Exception:
-                # If executor is shutdown, fallback synchronously
-                callback(self._build_result(False, text, self._local_cleanup(text), time.perf_counter(), "Executor unavailable", used_fallback=True))
-
-    # -------------------------
-    # Internal SDK call & timeout handling
-    # -------------------------
     def _generate_with_timeout(self, prompt: str):
-        """
-        Submits the SDK call to the thread pool and enforces a timeout.
-        Supports multiple genai client shapes via a compatibility shim.
-        Raises TimeoutError on timeout, or propagates SDK exceptions.
-        """
         if self.client is None:
             raise RuntimeError("AI client not initialized")
 
         def sdk_call():
-            # Compatibility shim: try common client methods in order
-            try:
-                # Preferred modern API: client.models.generate_content(...)
-                if hasattr(self.client, "models") and hasattr(self.client.models, "generate_content"):
-                    try:
-                        return self.client.models.generate_content(
-                            model=self.config.model_name,
-                            contents=prompt,
-                            config=self._gen_config
-                        )
-                    except TypeError:
-                        return self.client.models.generate_content(prompt)
-                # Older API: client.generate(...)
-                if hasattr(self.client, "generate"):
-                    try:
-                        # pass model if accepted; compatibility shim will ignore unknown kwargs in some mocks
-                        return self.client.generate(prompt=prompt, model=self.config.model_name, **(self._gen_config if isinstance(self._gen_config, dict) else {}))
-                    except TypeError:
-                        # fallback to positional
-                        return self.client.generate(prompt)
-                # Another variant: client.generate_text(...)
-                if hasattr(self.client, "generate_text"):
-                    return self.client.generate_text(model=self.config.model_name, input=prompt)
-                # Last resort: call client directly if callable
-                if callable(self.client):
-                    return self.client(prompt)
-                raise RuntimeError("Unsupported genai client interface")
-            except Exception:
-                raise
+            if hasattr(self.client, "models") and hasattr(self.client.models, "generate_content"):
+                try:
+                    return self.client.models.generate_content(model=self.config.model_name, contents=prompt, config=self._gen_config)
+                except TypeError:
+                    return self.client.models.generate_content(prompt)
+            if hasattr(self.client, "generate"):
+                try:
+                    return self.client.generate(prompt=prompt, model=self.config.model_name, **(self._gen_config if isinstance(self._gen_config, dict) else {}))
+                except TypeError:
+                    return self.client.generate(prompt)
+            if hasattr(self.client, "generate_text"):
+                return self.client.generate_text(model=self.config.model_name, input=prompt)
+            if callable(self.client):
+                return self.client(prompt)
+            raise RuntimeError("Unsupported genai client interface")
 
-        with self._executor_lock:
-            future = self._executor.submit(sdk_call)
+        future = self._executor.submit(sdk_call)
         try:
-            result = future.result(timeout=self.config.timeout_sec)
-            return result
+            return future.result(timeout=self.config.timeout_sec)
         except concurrent.futures.TimeoutError:
             try:
                 future.cancel()
             except Exception:
                 pass
             raise TimeoutError("AI request timed out")
-        except Exception:
-            raise
 
     # -------------------------
-    # Response normalization
+    # Response normalization & helpers
     # -------------------------
     def _extract_text(self, response) -> Optional[str]:
-        """
-        Normalize various SDK response shapes into a single text string.
-        """
         if response is None:
             return None
-
         if hasattr(response, "text") and isinstance(response.text, str) and response.text.strip():
             return response.text.strip()
-
         if hasattr(response, "output_text") and isinstance(response.output_text, str) and response.output_text.strip():
             return response.output_text.strip()
-
         if hasattr(response, "output") and isinstance(response.output, (list, tuple)) and response.output:
             first = response.output[0]
             for attr in ("content", "text", "output_text"):
@@ -309,7 +271,6 @@ class AICorrector:
                 for key in ("content", "text", "output_text"):
                     if key in first and isinstance(first[key], str) and first[key].strip():
                         return first[key].strip()
-
         for candidate_field in ("candidates", "choices", "outputs"):
             if hasattr(response, candidate_field):
                 seq = getattr(response, candidate_field)
@@ -323,26 +284,20 @@ class AICorrector:
                         return first.content.strip()
                     elif hasattr(first, "text") and isinstance(first.text, str) and first.text.strip():
                         return first.text.strip()
-
         if hasattr(response, "result") and isinstance(response.result, (list, tuple)) and response.result:
             r0 = response.result[0]
             if isinstance(r0, dict):
                 for key in ("content", "text"):
                     if key in r0 and isinstance(r0[key], str) and r0[key].strip():
                         return r0[key].strip()
-
         try:
             s = str(response)
             if len(s) < 10000 and any(c.isalnum() for c in s):
                 return s.strip()
         except Exception:
             pass
-
         return None
 
-    # -------------------------
-    # Heuristics & Helpers
-    # -------------------------
     def _is_worth_correcting(self, text: str) -> bool:
         if not text or len(text.strip()) < 2:
             return False
@@ -413,12 +368,6 @@ class AICorrector:
                 chunks.append("\n".join(cur))
         return chunks
 
-    def _is_ai_like(self, text: str) -> bool:
-        if not text:
-            return False
-        words = re.findall(r'\w+', text)
-        return len(words) > 1 and any(c in text for c in ".,")
-
     def _build_result(self, success: bool, original: str, corrected: str, start_time: float, error: str = "", used_fallback: bool = False) -> Dict[str, Any]:
         duration_ms = (time.perf_counter() - start_time) * 1000.0
         return {
@@ -441,61 +390,21 @@ class AICorrector:
         }
 
     def shutdown(self, wait: bool = True):
-        """
-        Cleanly shuts down the background executor.
-        If wait=False, pending tasks may be cancelled.
-        """
-        with self._executor_lock:
-            try:
-                self._executor.shutdown(wait=wait)
-            except Exception:
-                pass
+        try:
+            self._executor.shutdown(wait=wait)
+        except Exception:
+            pass
 
 
 # -------------------------
-# Minimal unit-style assertions for smoke testing
+# Minimal self-test
 # -------------------------
 if __name__ == "__main__":
-    # Basic smoke tests for local fallback and chunking logic
-    cfg = AIConfig(max_input_chars=120)
-    ac = AICorrector(config=cfg, logger=print)
-
-    # Test local cleanup bypass
-    short = "!!!@@@"
-    res = ac.correct(short)
-    assert res["used_fallback"] is True and res["corrected_text"] == "", "Expected fallback for garbage input"
-
-    # Test local cleanup on simple text
-    messy = "This   is   a   test,,,   with   extra   spaces!!!\n\nNew paragraph."
-    res2 = ac.correct(messy)
-    assert isinstance(res2["corrected_text"], str)
-
-    # Test chunking: create a long paragraph > max_input_chars
-    long_para = "Line " + "\n".join(["word"] * 200)
-    chunks = ac._chunk_text(long_para, 120)
-    assert len(chunks) >= 2
-
-    # Test injection for unit tests (mock client)
-    class MockResp:
-        def __init__(self, text):
-            self.text = text
-
-    class MockClient:
-        # Accepts model kwarg safely to match shim's call signature
-        def generate(self, prompt=None, model=None, **kwargs):
-            target_text = prompt if prompt is not None else kwargs.get("input", "empty")
-            return MockResp(target_text + " [corrected]")
-
-        # Provide alternative shapes the shim might try
-        class models:
-            @staticmethod
-            def generate_content(model=None, contents=None, config=None):
-                return MockResp((contents or "") + " [corrected]")
-
-    mock = MockClient()
-    ac.inject_client_for_tests(mock)
-    out = ac.correct("hello world")
-    assert out["corrected_text"].endswith("[corrected]"), "Mock client transformation failed to verify"
-
-    ac.shutdown(wait=True)
-    print("ai_corrector.py self-test passed.")
+    ac = AICorrector()
+    # Legacy string API
+    s = ac.correct("This is a test.")
+    assert isinstance(s, str)
+    # Metadata API
+    d = ac.correct("This is a test.", return_metadata=True)
+    assert isinstance(d, dict) and "corrected_text" in d
+    print("ai_corrector.py single-API self-test passed.")

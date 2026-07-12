@@ -1,4 +1,4 @@
-from core.pipeline import ProcessingPipeline
+from core.pipeline import Pipeline
 
 
 class ApplicationController:
@@ -12,7 +12,7 @@ class ApplicationController:
 
     def __init__(self):
 
-        self.pipeline = ProcessingPipeline()
+        self.pipeline = Pipeline()
 
     def run(self):
 

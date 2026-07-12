@@ -92,7 +92,7 @@ class StrokeManager:
         self._total_length: float = 0.0
 
         # Thread safety
-        self._lock = threading.Lock() if thread_safe else None
+        self._lock = threading.RLock() if thread_safe else None
 
     # -------------------------
     # Internal helpers

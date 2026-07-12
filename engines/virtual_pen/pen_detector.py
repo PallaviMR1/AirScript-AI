@@ -1,215 +1,592 @@
 """
 AirScript AI
-Pen Detector
+Pen Detector V2
 
-Professional gesture classification and state machine for digital ink.
+Lightweight gesture detector for real-time air writing.
 
-Upgrades:
-✓ Safe attribute fetching (getattr fallbacks for HandTracker compatibility)
-✓ EMA Confidence Smoothing (prevents micro-jitter in the score)
-✓ Weighted 5-finger scoring (Thumb, Index, Middle, Ring, Pinky)
-✓ Internal rich state machine wrapped in a backwards-compatible binary API
+Features
+--------
+✓ Index finger writing gesture
+✓ Confidence smoothing
+✓ Hysteresis
+✓ Stable writing detection
+✓ Compatible with current pipeline
 """
 
 import math
 import time
-from enum import Enum
-from typing import Tuple
 
+from enum import Enum
+
+
+# --------------------------------------------------------
+# Public API
+# --------------------------------------------------------
 
 class PenState(Enum):
-    """Public API states expected by pipeline.py"""
+
     HOVER = 0
+
     WRITING = 1
 
 
-class _InternalState(Enum):
-    """Internal temporal states for advanced gesture hysteresis"""
-    IDLE = 0
-    READY = 1
-    PREPARING = 2
-    WRITING = 3
-    PAUSED = 4
-    LOST = 5
-
+# --------------------------------------------------------
+# Pen Detector
+# --------------------------------------------------------
 
 class PenDetector:
-    def __init__(
-        self,
-        enter_threshold: float = 0.82,
-        exit_threshold: float = 0.65,
-        prep_duration: float = 0.05,
-        pause_cooldown: float = 0.25,
-        ema_alpha: float = 0.15,
-    ):
-        self.enter_threshold = enter_threshold
-        self.exit_threshold = exit_threshold
-        self.prep_duration = prep_duration
-        self.pause_cooldown = pause_cooldown
-        self.ema_alpha = ema_alpha
 
-        self._state = _InternalState.IDLE
+    def __init__(
+
+        self,
+
+        enter_threshold=0.55,
+
+        exit_threshold=0.40,
+
+        ema_alpha=0.35,
+
+        hold_time=0.04,
+
+    ):
+
+        # Gesture thresholds
+
+        self.enter_threshold = float(enter_threshold)
+
+        self.exit_threshold = float(exit_threshold)
+
+        self.ema_alpha = float(ema_alpha)
+
+        self.hold_time = float(hold_time)
+
+        # Current state
+
+        self.state = PenState.HOVER
+
         self.current_confidence = 0.0
 
-        # Temporal trackers
-        self.state_enter_time = time.perf_counter()
-        self.last_update_time = time.perf_counter()
+        self.last_transition = time.perf_counter()
 
     # --------------------------------------------------
-    # 3D Vector Math
+    # Angle helper
     # --------------------------------------------------
-    def _calculate_3d_angle(self, p1, p2, p3) -> float:
-        """
-        Calculates the angle at p2 formed by vectors p2->p1 and p2->p3.
-        Uses normalized 3D coordinates (x, y, z) for rotation invariance.
-        """
-        v1 = (p1.x - p2.x, p1.y - p2.y, p1.z - p2.z)
-        v2 = (p3.x - p2.x, p3.y - p2.y, p3.z - p2.z)
 
-        dot = v1[0] * v2[0] + v1[1] * v2[1] + v1[2] * v2[2]
-        mag1 = math.sqrt(v1[0]**2 + v1[1]**2 + v1[2]**2)
-        mag2 = math.sqrt(v2[0]**2 + v2[1]**2 + v2[2]**2)
+    @staticmethod
+    def _angle(a, b, c):
 
-        if mag1 * mag2 == 0:
-            return 0.0
+        ab = (
 
-        val = max(-1.0, min(1.0, dot / (mag1 * mag2)))
-        return math.degrees(math.acos(val))
+            a.x - b.x,
 
-    # --------------------------------------------------
-    # Finger Geometry Scoring
-    # --------------------------------------------------
-    def _score_extension(self, hand, mcp_idx: int, pip_idx: int, tip_idx: int) -> float:
-        lm = hand.landmarks
-        angle = self._calculate_3d_angle(lm[mcp_idx], lm[pip_idx], lm[tip_idx])
-        return max(0.0, min(1.0, (angle - 130.0) / 40.0))
+            a.y - b.y,
 
-    def _score_curl(self, hand, mcp_idx: int, pip_idx: int, tip_idx: int) -> float:
-        lm = hand.landmarks
-        angle = self._calculate_3d_angle(lm[mcp_idx], lm[pip_idx], lm[tip_idx])
-        return max(0.0, min(1.0, (150.0 - angle) / 60.0))
+            a.z - b.z,
 
-    # --------------------------------------------------
-    # Confidence Engine
-    # --------------------------------------------------
-    def _calculate_confidence(self, hand) -> float:
-        if hand is None or len(hand.landmarks) < 21:
-            return 0.0
-
-        # Weighted 5-finger gesture scoring
-        idx_ext = self._score_extension(hand, 5, 6, 8)
-        mid_curl = self._score_curl(hand, 9, 10, 12)
-        rng_curl = self._score_curl(hand, 13, 14, 16)
-        pnk_curl = self._score_curl(hand, 17, 18, 20)
-        
-        # Thumb tuck relies on CMC(1), MCP(2), TIP(4)
-        thb_curl = self._score_curl(hand, 1, 2, 4)
-
-        gesture_score = (
-            (idx_ext * 0.40) +
-            (mid_curl * 0.20) +
-            (rng_curl * 0.15) +
-            (pnk_curl * 0.15) +
-            (thb_curl * 0.10)
         )
-        
-        # Fast fail: Index must be at least partially extended
-        gesture_score *= max(0.0, min(1.0, idx_ext * 2.0))
 
-        # Safe metadata fetching
-        tracking_score = getattr(hand, "score", 1.0)
-        raw_confidence = gesture_score * tracking_score
+        cb = (
 
-        # Kinematic Penalty
-        velocity = getattr(hand, "velocity", (0.0, 0.0))
-        vel_mag = math.hypot(velocity[0], velocity[1])
-        if vel_mag > 4000.0:
-            raw_confidence *= 0.7 
+            c.x - b.x,
 
-        return float(max(0.0, min(1.0, raw_confidence)))
+            c.y - b.y,
+
+            c.z - b.z,
+
+        )
+
+        dot = (
+
+            ab[0] * cb[0] +
+
+            ab[1] * cb[1] +
+
+            ab[2] * cb[2]
+
+        )
+
+        mag1 = math.sqrt(
+
+            ab[0]**2 +
+
+            ab[1]**2 +
+
+            ab[2]**2
+
+        )
+
+        mag2 = math.sqrt(
+
+            cb[0]**2 +
+
+            cb[1]**2 +
+
+            cb[2]**2
+
+        )
+
+        if mag1 == 0 or mag2 == 0:
+
+            return 0.0
+
+        value = max(
+
+            -1.0,
+
+            min(
+
+                1.0,
+
+                dot / (mag1 * mag2)
+
+            )
+
+        )
+
+        return math.degrees(
+
+            math.acos(value)
+
+        )
+        # --------------------------------------------------
+    # Finger scoring
+    # --------------------------------------------------
+
+    def _extension_score(self, hand, mcp, pip, tip):
+        """
+        Returns a score between 0 and 1 indicating how
+        extended a finger is.
+        """
+
+        lm = hand.landmarks
+
+        angle = self._angle(
+
+            lm[mcp],
+            lm[pip],
+            lm[tip],
+
+        )
+
+        return max(
+
+            0.0,
+
+            min(
+
+                1.0,
+
+                (angle - 135.0) / 35.0
+
+            )
+
+        )
 
     # --------------------------------------------------
-    # Temporal State Machine
-    # --------------------------------------------------
-    def _transition(self, new_state: _InternalState, now: float):
-        if self._state != new_state:
-            self._state = new_state
-            self.state_enter_time = now
 
-    def update(self, hand) -> Tuple[_InternalState, float]:
-        now = time.perf_counter()
-        
+    def _curl_score(self, hand, mcp, pip, tip):
+        """
+        Returns a score between 0 and 1 indicating how
+        folded a finger is.
+        """
+
+        lm = hand.landmarks
+
+        angle = self._angle(
+
+            lm[mcp],
+            lm[pip],
+            lm[tip],
+
+        )
+
+        return max(
+
+            0.0,
+
+            min(
+
+                1.0,
+
+                (155.0 - angle) / 60.0
+
+            )
+
+        )
+
+    # --------------------------------------------------
+    # Confidence
+    # --------------------------------------------------
+
+    def _calculate_confidence(self, hand):
+
         if hand is None:
-            raw_conf = 0.0
-        else:
-            raw_conf = self._calculate_confidence(hand)
 
-        # EMA Smoothing for stability
+            return 0.0
+
+        if len(hand.landmarks) < 21:
+
+            return 0.0
+
+        # -------------------------------
+        # Finger scores
+        # -------------------------------
+
+        index_extension = self._extension_score(
+
+            hand,
+
+            5,
+
+            6,
+
+            8,
+
+        )
+
+        middle_curl = self._curl_score(
+
+            hand,
+
+            9,
+
+            10,
+
+            12,
+
+        )
+
+        ring_curl = self._curl_score(
+
+            hand,
+
+            13,
+
+            14,
+
+            16,
+
+        )
+
+        pinky_curl = self._curl_score(
+
+            hand,
+
+            17,
+
+            18,
+
+            20,
+
+        )
+
+        thumb_curl = self._curl_score(
+
+            hand,
+
+            1,
+
+            2,
+
+            4,
+
+        )
+
+        # -------------------------------
+        # Gesture confidence
+        # -------------------------------
+
+        gesture = (
+
+            index_extension * 0.45 +
+
+            middle_curl * 0.20 +
+
+            ring_curl * 0.15 +
+
+            pinky_curl * 0.10 +
+
+            thumb_curl * 0.10
+
+        )
+
+        # Require the index finger to be
+        # reasonably extended.
+
+        gesture *= max(
+
+            0.0,
+
+            min(
+
+                1.0,
+
+                index_extension * 1.8
+
+            )
+
+        )
+
+        # -------------------------------
+        # Tracking quality
+        # -------------------------------
+
+        tracking_score = getattr(
+
+            hand,
+
+            "score",
+
+            1.0,
+
+        )
+
+        confidence = (
+
+            gesture *
+
+            tracking_score
+
+        )
+
+        # -------------------------------
+        # Velocity penalty
+        # -------------------------------
+
+        vx, vy = getattr(
+
+            hand,
+
+            "velocity",
+
+            (0.0, 0.0),
+
+        )
+
+        speed = math.hypot(
+
+            vx,
+
+            vy,
+
+        )
+
+        if speed > 5000.0:
+
+            confidence *= 0.85
+
+        confidence = max(
+
+            0.0,
+
+            min(
+
+                1.0,
+
+                confidence
+
+            )
+
+        )
+
+        # -------------------------------
+        # EMA smoothing
+        # -------------------------------
+
         self.current_confidence = (
-            (1.0 - self.ema_alpha) * self.current_confidence + 
-            (self.ema_alpha * raw_conf)
+
+            (1.0 - self.ema_alpha)
+
+            *
+
+            self.current_confidence
+
+            +
+
+            self.ema_alpha
+
+            *
+
+            confidence
+
         )
 
-        time_in_state = now - self.state_enter_time
+        return self.current_confidence
+    
+        # --------------------------------------------------
+    # State Machine
+    # --------------------------------------------------
 
-        # Scenario 1: Tracking Lost
-        if hand is None:
-            if self._state == _InternalState.WRITING:
-                self._transition(_InternalState.PAUSED, now)
-            elif self._state == _InternalState.PAUSED and time_in_state > self.pause_cooldown:
-                self._transition(_InternalState.LOST, now)
-            elif self._state not in (_InternalState.PAUSED, _InternalState.LOST):
-                self._transition(_InternalState.LOST, now)
-            
-            return self._state, self.current_confidence
+    def update(self, hand):
+        """
+        Updates the detector state.
 
-        # Scenario 2: High Confidence
-        if self.current_confidence >= self.enter_threshold:
-            if self._state in (_InternalState.IDLE, _InternalState.READY, _InternalState.LOST):
-                self._transition(_InternalState.PREPARING, now)
-            elif self._state == _InternalState.PREPARING and time_in_state >= self.prep_duration:
-                self._transition(_InternalState.WRITING, now)
-            elif self._state == _InternalState.PAUSED:
-                # 50ms stable cooldown before resuming from pause
-                if time_in_state >= 0.05:
-                    self._transition(_InternalState.WRITING, now)
+        Returns
+        -------
+        (PenState, confidence)
+        """
 
-        # Scenario 3: Low Confidence
-        elif self.current_confidence < self.exit_threshold:
-            if self._state == _InternalState.WRITING:
-                self._transition(_InternalState.PAUSED, now)
-            elif self._state == _InternalState.PAUSED and time_in_state >= self.pause_cooldown:
-                self._transition(_InternalState.READY, now)
-            elif self._state in (_InternalState.PREPARING, _InternalState.LOST):
-                self._transition(_InternalState.READY, now)
-            elif self._state == _InternalState.READY and time_in_state > 2.0:
-                self._transition(_InternalState.IDLE, now)
+        now = time.perf_counter()
 
-        # Hysteresis Zone: do nothing
+        confidence = self._calculate_confidence(hand)
+
+        # ------------------------------------------
+        # Enter WRITING
+        # ------------------------------------------
+
+        if self.state == PenState.HOVER:
+
+            if confidence >= self.enter_threshold:
+
+                if (now - self.last_transition) >= self.hold_time:
+
+                    self.state = PenState.WRITING
+
+                    self.last_transition = now
+
+            else:
+
+                # keep timer fresh until confidence rises
+                self.last_transition = now
+
+        # ------------------------------------------
+        # Leave WRITING
+        # ------------------------------------------
+
         else:
-            if self._state in (_InternalState.IDLE, _InternalState.LOST):
-                self._transition(_InternalState.READY, now)
 
-        return self._state, self.current_confidence
+            if confidence <= self.exit_threshold:
+
+                if (now - self.last_transition) >= self.hold_time:
+
+                    self.state = PenState.HOVER
+
+                    self.last_transition = now
+
+            else:
+
+                self.last_transition = now
+
+        return self.state, confidence
 
     # --------------------------------------------------
-    # Public Pipeline API
+    # Public API
     # --------------------------------------------------
-    def get_state(self, hand) -> PenState:
+
+    def get_state(self, hand):
         """
-        Translates the internal rich state machine into the 
-        binary HOVER/WRITING output that pipeline.py expects.
+        Returns:
+
+            PenState.HOVER
+
+        or
+
+            PenState.WRITING
         """
-        internal_state, _ = self.update(hand)
-        
-        # Only output WRITING if the internal machine is fully locked in
-        if internal_state == _InternalState.WRITING:
-            return PenState.WRITING
-            
-        return PenState.HOVER
+
+        state, confidence = self.update(hand)
+
+        # Optional debug (comment out after testing)
+        #
+        # print(
+        #     f"Pen: {state.name:<8} "
+        #     f"Confidence={confidence:.2f}"
+        # )
+
+        return state
+        # --------------------------------------------------
+    # Utilities
+    # --------------------------------------------------
+
+    def get_confidence(self):
+        """
+        Returns the current smoothed confidence.
+
+        Useful for:
+            • HUD
+            • Performance monitor
+            • Debugging
+        """
+
+        return float(self.current_confidence)
+
+    # --------------------------------------------------
+
+    def is_writing(self):
+        """
+        Convenience helper.
+        """
+
+        return self.state == PenState.WRITING
+
+    # --------------------------------------------------
+
+    def is_hovering(self):
+        """
+        Convenience helper.
+        """
+
+        return self.state == PenState.HOVER
+
+    # --------------------------------------------------
 
     def reset(self):
-        """Hard reset for pipeline clears."""
-        self._state = _InternalState.IDLE
+        """
+        Resets detector state.
+
+        Call when:
+            • Pipeline resets
+            • User clears canvas
+            • Camera restarts
+        """
+
+        self.state = PenState.HOVER
+
         self.current_confidence = 0.0
-        self.state_enter_time = time.perf_counter()
+
+        self.last_transition = time.perf_counter()
+
+    # --------------------------------------------------
+
+    def get_debug_info(self):
+        """
+        Returns detector telemetry.
+
+        Example
+        -------
+        {
+            "state": "WRITING",
+            "confidence": 0.81,
+            "enter_threshold": 0.55,
+            "exit_threshold": 0.40
+        }
+        """
+
+        return {
+
+            "state": self.state.name,
+
+            "confidence": round(
+                self.current_confidence,
+                3,
+            ),
+
+            "enter_threshold": self.enter_threshold,
+
+            "exit_threshold": self.exit_threshold,
+
+        }
+
+    # --------------------------------------------------
+
+    def __repr__(self):
+
+        return (
+
+            f"PenDetector("
+
+            f"state={self.state.name}, "
+
+            f"confidence={self.current_confidence:.2f})"
+
+        )
