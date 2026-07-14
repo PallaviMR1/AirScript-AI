@@ -16,11 +16,17 @@ Stable public API:
 This module prefers pytesseract when available and falls back gracefully while preserving
 the legacy string API. It intentionally exposes a single function name with an optional
 flag rather than multiple similarly named functions.
+
+On Windows, Tesseract must be installed separately and its path set either:
+  - Via PATH environment variable (add Tesseract-OCR folder to Windows PATH), OR
+  - Via the TESSERACT_CMD env var, e.g.:
+        set TESSERACT_CMD=C:\Program Files\Tesseract-OCR\tesseract.exe
 """
 
 from __future__ import annotations
 
 import os
+import shutil
 from typing import Optional, Dict, Any, List
 
 import cv2
@@ -30,9 +36,99 @@ import numpy as np
 try:
     import pytesseract  # type: ignore
     from pytesseract import Output  # type: ignore
+
+    # ------------------------------------------------------------------
+    # Windows: auto-locate Tesseract binary so users don't need to
+    # manually set TESSDATA_PREFIX or add Tesseract to PATH.
+    # Priority:
+    #   1. TESSERACT_CMD environment variable (user override)
+    #   2. PATH (already works if user added it)
+    #   3. Common Windows default install location
+    # ------------------------------------------------------------------
+    _tess_cmd = os.environ.get("TESSERACT_CMD", "")
+    if _tess_cmd and os.path.isfile(_tess_cmd):
+        pytesseract.pytesseract.tesseract_cmd = _tess_cmd
+    elif shutil.which("tesseract") is None:
+        # Not in PATH — try the default Windows install path
+        _default_paths = [
+            r"C:\Program Files\Tesseract-OCR\tesseract.exe",
+            r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
+            r"C:\Users\{}\AppData\Local\Programs\Tesseract-OCR\tesseract.exe".format(
+                os.environ.get("USERNAME", "")
+            ),
+        ]
+        for _p in _default_paths:
+            if os.path.isfile(_p):
+                pytesseract.pytesseract.tesseract_cmd = _p
+                break
+        else:
+            # Try to call anyway — if Tesseract is in PATH it will work;
+            # if not, pytesseract will raise a descriptive error at call time.
+            pass
+
 except Exception:
     pytesseract = None
     Output = None
+
+
+def _tesseract_available() -> bool:
+    """Return True if pytesseract and the Tesseract binary are both usable."""
+    if pytesseract is None:
+        return False
+    try:
+        pytesseract.get_tesseract_version()
+        return True
+    except Exception:
+        return False
+
+
+# Cache availability check (expensive call, only once at startup)
+_TESS_OK: Optional[bool] = None
+
+
+def _check_tess() -> bool:
+    global _TESS_OK
+    if _TESS_OK is None:
+        _TESS_OK = _tesseract_available()
+        if not _TESS_OK:
+            print(
+                "[OCR] WARNING: Tesseract OCR binary not found. "
+                "Install Tesseract from https://github.com/tesseract-ocr/tesseract/releases "
+                "and either add it to PATH or set the TESSERACT_CMD environment variable.\n"
+                "  Example: $env:TESSERACT_CMD = 'C:\\Program Files\\Tesseract-OCR\\tesseract.exe'"
+            )
+        else:
+            ver = pytesseract.get_tesseract_version()
+            print(f"[OCR] Tesseract {ver} ready.")
+    return _TESS_OK
+
+
+def _preprocess_for_ocr(img: np.ndarray) -> np.ndarray:
+    """
+    Convert a canvas image to a clean binary image for best OCR accuracy.
+    Handles both light (white bg + dark ink) and dark (dark bg + light ink) canvases.
+    """
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+
+    # Upscale 2x — Tesseract works best at ~300 DPI
+    h, w = gray.shape
+    gray = cv2.resize(gray, (w * 2, h * 2), interpolation=cv2.INTER_CUBIC)
+
+    # Detect whether background is light or dark
+    mean_val = gray.mean()
+    if mean_val < 127:
+        # Dark background (DARK theme) — invert so text is dark on white
+        gray = cv2.bitwise_not(gray)
+
+    # Denoise + threshold
+    gray = cv2.GaussianBlur(gray, (3, 3), 0)
+    _, th = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+
+    # Erode the white background, which thickens the black ink
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (2, 2))
+    th = cv2.erode(th, kernel, iterations=1)
+
+    return th
 
 
 class OCREngine:
@@ -41,10 +137,17 @@ class OCREngine:
         config may include:
           - language: OCR language (default 'eng')
           - debug: bool
+          - psm: Tesseract page segmentation mode (default 6 = uniform block of text)
         """
         self.config = config or {}
         self.language = self.config.get("language", "eng")
         self.debug = bool(self.config.get("debug", False))
+        # PSM 6 = assume a uniform block of text (good for handwriting on canvas)
+        # PSM 7 = single text line (use if writing one line at a time)
+        self.psm = int(self.config.get("psm", 6))
+
+        # Trigger availability check at construction so the warning appears early
+        _check_tess()
 
     # Single unified API
     def recognize(self, image_path: str, return_confidence: bool = False) -> Any:
@@ -58,16 +161,17 @@ class OCREngine:
             return self._recognize_string(image_path)
 
         # Attempt to return structured result with per-word confidences
-        if pytesseract is not None and Output is not None:
+        if _check_tess() and Output is not None:
             try:
                 img = cv2.imread(image_path, cv2.IMREAD_COLOR)
                 if img is None:
                     raise FileNotFoundError(f"Image not found: {image_path}")
 
-                gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-                _, th = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-
-                data = pytesseract.image_to_data(th, lang=self.language, output_type=Output.DICT)
+                th = _preprocess_for_ocr(img)
+                cfg = f"--psm {self.psm}"
+                data = pytesseract.image_to_data(th, lang=self.language,
+                                                 output_type=Output.DICT,
+                                                 config=cfg)
                 n = len(data.get("level", []))
                 words: List[Dict[str, Any]] = []
                 text_parts: List[str] = []
@@ -97,7 +201,6 @@ class OCREngine:
             except Exception as e:
                 if self.debug:
                     print("OCR confidence extraction failed:", e)
-                # Fall back to plain string result wrapped in dict
                 text = self._recognize_string(image_path)
                 return {"text": text, "words": [], "confidence": None}
 
@@ -112,20 +215,19 @@ class OCREngine:
         """
         Return recognized text as a string using the best available backend.
         """
-        if pytesseract is not None:
+        if _check_tess():
             try:
                 img = cv2.imread(image_path, cv2.IMREAD_COLOR)
                 if img is None:
                     raise FileNotFoundError(f"Image not found: {image_path}")
-                gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-                _, th = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-                text = pytesseract.image_to_string(th, lang=self.language)
+                th = _preprocess_for_ocr(img)
+                cfg = f"--psm {self.psm}"
+                text = pytesseract.image_to_string(th, lang=self.language, config=cfg)
                 return text.strip()
-            except Exception:
+            except Exception as e:
                 if self.debug:
-                    print("pytesseract string recognition failed, falling back to empty string.")
+                    print(f"pytesseract recognition failed: {e}")
                 return ""
-        # If no OCR backend available, return empty string (caller should handle)
         return ""
 
 
@@ -144,11 +246,13 @@ if __name__ == "__main__":
 
         # Legacy string API
         s = engine.recognize(tmp)
+        print(f"Recognized: {repr(s)}")
         assert isinstance(s, str)
 
         # New metadata API
         meta = engine.recognize(tmp, return_confidence=True)
         assert isinstance(meta, dict) and "text" in meta
+        print(f"Metadata: {meta}")
 
         print("ocr_engine.py self-test passed.")
     finally:

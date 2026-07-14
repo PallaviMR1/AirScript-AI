@@ -272,6 +272,16 @@ class StrokeManager:
                 self._reset_state()
                 return None
 
+            # Trim the trailing "hook". Since FPS is low, only trim 1 point.
+            try:
+                pts = getattr(self.current_stroke, "points", [])
+                if isinstance(pts, list) and len(pts) > 4:
+                    self.current_stroke.points = pts[:-1]
+                    if hasattr(self.current_stroke, "recompute_metrics"):
+                        self.current_stroke.recompute_metrics()
+            except Exception:
+                pass
+
             try:
                 if hasattr(self.current_stroke, "finish"):
                     self.current_stroke.finish()

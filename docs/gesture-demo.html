@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AirScript AI Gesture Demo</title>
+  <style>
+    :root { color-scheme: dark; font-family: Inter, Segoe UI, sans-serif; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #10151f; }
+    .demo { width: min(960px, 96vw); aspect-ratio: 16 / 9; position: relative; overflow: hidden; border-radius: 24px; background: #f8fafc; box-shadow: 0 28px 90px #0009; }
+    .title { position: absolute; z-index: 3; top: 28px; left: 36px; color: #172033; font-size: clamp(24px, 3vw, 42px); font-weight: 800; }
+    .subtitle { position: absolute; z-index: 3; top: 82px; left: 38px; color: #596579; font-size: clamp(13px, 1.45vw, 20px); }
+    .rule { position: absolute; left: 0; right: 0; height: 1px; background: #dbe6f4; }
+    .rule:nth-of-type(1) { top: 40%; } .rule:nth-of-type(2) { top: 58%; } .rule:nth-of-type(3) { top: 76%; }
+    .margin { position: absolute; top: 0; bottom: 0; left: 16%; width: 3px; background: #f4b2b9; }
+    .step { position: absolute; bottom: 30px; left: 38px; z-index: 3; padding: 13px 18px; border-radius: 12px; color: white; background: #172033; font-size: clamp(14px, 1.6vw, 22px); font-weight: 700; }
+    .step span { display: none; } .step .one { display: inline; }
+    .hand { position: absolute; width: 185px; height: 155px; right: 8%; top: 23%; z-index: 4; transform-origin: 74% 70%; animation: hand-move 9s infinite ease-in-out; }
+    .palm { position: absolute; width: 86px; height: 104px; right: 10px; bottom: 0; border-radius: 42px 42px 34px 34px; background: #f4c39c; border: 5px solid #bc835f; }
+    .finger { position: absolute; width: 27px; border-radius: 18px; background: #f4c39c; border: 5px solid #bc835f; transform-origin: bottom; }
+    .index { height: 126px; right: 60px; bottom: 77px; transform: rotate(-9deg); }
+    .middle { height: 106px; right: 22px; bottom: 69px; transform: rotate(64deg); animation: middle-pause 9s infinite ease-in-out; }
+    .thumb { height: 70px; right: 121px; bottom: 49px; transform: rotate(40deg); }
+    .dot { position: absolute; width: 24px; height: 24px; border-radius: 50%; border: 4px solid #20a766; background: #e8fff3; z-index: 5; animation: cursor-move 9s infinite ease-in-out; }
+    .dot::after { content: ''; position: absolute; inset: 6px; border-radius: 50%; background: #20a766; }
+    .ink { position: absolute; z-index: 2; left: 28%; top: 46%; width: 0; height: 100px; border-bottom: 8px solid #172033; border-radius: 0 0 52% 47%; transform: rotate(-7deg); animation: ink-write 9s infinite ease-in-out; }
+    .ink::after { content: ''; position: absolute; width: 45%; height: 48px; right: -7px; bottom: -8px; border: 8px solid #172033; border-left: 0; border-bottom: 0; border-radius: 0 55px 0 0; }
+    .badge { position: absolute; z-index: 5; right: 38px; bottom: 34px; padding: 10px 14px; color: #166c43; background: #e9fff3; border: 2px solid #73d9a5; border-radius: 999px; font-weight: 800; animation: badge 9s infinite; }
+    @keyframes hand-move { 0%, 14% { transform: translate(20px, 45px) rotate(3deg); } 22%, 66% { transform: translate(-235px, 132px) rotate(-4deg); } 80%, 100% { transform: translate(32px, 54px) rotate(3deg); } }
+    @keyframes cursor-move { 0%, 14% { transform: translate(710px, 210px); } 22% { transform: translate(300px, 290px); } 66% { transform: translate(580px, 344px); border-color: #ef4d55; background: #fff0f0; } 80%, 100% { transform: translate(710px, 210px); } }
+    @keyframes middle-pause { 0%, 67% { transform: rotate(64deg); } 74%, 100% { transform: rotate(5deg) translate(-4px, -4px); } }
+    @keyframes ink-write { 0%, 24% { width: 0; opacity: 0; } 28% { opacity: 1; } 66% { width: 305px; opacity: 1; } 75%, 100% { width: 305px; opacity: 1; } }
+    @keyframes badge { 0%, 19%, 76%, 100% { color: #166c43; background: #e9fff3; border-color: #73d9a5; } 25%, 70% { color: #a22026; background: #fff0f0; border-color: #ef8990; } }
+    @keyframes labels { 0%, 19% { opacity: 1; } 20%, 69% { opacity: 0; } 70%, 100% { opacity: 0; } }
+    @keyframes writing-label { 0%, 19%, 70%, 100% { opacity: 0; } 20%, 69% { opacity: 1; } }
+    @keyframes pause-label { 0%, 69% { opacity: 0; } 70%, 100% { opacity: 1; } }
+    .one { animation: labels 9s infinite; } .two { animation: writing-label 9s infinite; } .three { animation: pause-label 9s infinite; }
+  </style>
+</head>
+<body>
+  <main class="demo" aria-label="Looping demonstration of AirScript gestures">
+    <div class="title">AirScript AI: Write in the Air</div>
+    <div class="subtitle">Raise your index finger to write. Raise index + middle fingers to pause.</div>
+    <div class="margin"></div><div class="rule"></div><div class="rule"></div><div class="rule"></div>
+    <div class="ink"></div><div class="dot"></div>
+    <div class="hand"><div class="palm"></div><div class="finger index"></div><div class="finger middle"></div><div class="finger thumb"></div></div>
+    <div class="badge">● Tracking live</div>
+    <div class="step"><span class="one">1. Hover: show no writing gesture to keep the green cursor</span><span class="two">2. Raise only your index finger: red cursor means writing</span><span class="three">3. Raise index + middle fingers: pause and finish the stroke</span></div>
+  </main>
+</body>
+</html>

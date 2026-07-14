@@ -48,7 +48,11 @@ def _atomic_write_file(path: str, write_fn):
     The write_fn should write to the provided path (string) and raise on failure.
     """
     dirpath = os.path.dirname(os.path.abspath(path)) or "."
-    fd, tmp = tempfile.mkstemp(dir=dirpath)
+    # OpenCV chooses its encoder from the filename extension.  Keeping the
+    # target suffix on the temporary file is therefore essential for PNG
+    # exports (and also makes the temporary file inspectable on failure).
+    suffix = os.path.splitext(path)[1]
+    fd, tmp = tempfile.mkstemp(dir=dirpath, suffix=suffix)
     os.close(fd)
     try:
         write_fn(tmp)
@@ -77,7 +81,7 @@ class CanvasExporter:
     # Utilities
     # -------------------------
     def _generate_filename(self, ext: str, prefix: str = "handwriting") -> str:
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         return f"{prefix}_{timestamp}.{ext}"
 
     def _validate_image(self, image: np.ndarray) -> bool:
@@ -209,7 +213,8 @@ class CanvasExporter:
                 if Image is None:
                     # Fallback: OpenCV can write 4-channel PNG
                     def write_fn(path):
-                        cv2.imwrite(path, rgba)
+                        if not cv2.imwrite(path, rgba):
+                            raise IOError("OpenCV could not write PNG")
                     _atomic_write_file(filepath, write_fn)
                 else:
                     pil = Image.fromarray(cv2.cvtColor(rgba, cv2.COLOR_BGRA2RGBA))
@@ -219,7 +224,8 @@ class CanvasExporter:
             else:
                 bgr = self._ensure_bgr(image)
                 def write_fn(path):
-                    cv2.imwrite(path, bgr)
+                    if not cv2.imwrite(path, bgr):
+                        raise IOError("OpenCV could not write PNG")
                 _atomic_write_file(filepath, write_fn)
 
             success, size = self._verify_file(filepath)

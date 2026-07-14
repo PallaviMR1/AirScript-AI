@@ -1,49 +1,30 @@
-"""
-AirScript AI
-OCR Recognition Engine
+"""Compatibility adapter for the project's single supported OCR backend."""
 
-Uses EasyOCR to recognize handwriting
-from the writing canvas.
-"""
+from __future__ import annotations
+
+import os
+import tempfile
 
 import cv2
-import easyocr
+
+from engines.recognition.ocr_engine import OCREngine
 
 
 class OCRRecognizer:
+    """Recognize a canvas image without requiring the unused EasyOCR package."""
 
-    def __init__(self):
-
-        print("Loading EasyOCR...")
-
-        self.reader = easyocr.Reader(
-            ['en'],
-            gpu=False
-        )
-
-        print("EasyOCR Ready.")
-
-    # --------------------------------------------
+    def __init__(self, config=None):
+        self.engine = OCREngine(config=config)
 
     def recognize(self, image):
-
         if image is None:
             return ""
-
-        gray = cv2.cvtColor(
-            image,
-            cv2.COLOR_BGR2GRAY
-        )
-
-        results = self.reader.readtext(
-            gray,
-            detail=0,
-            paragraph=True,
-        )
-
-        if len(results) == 0:
-            return ""
-
-        text = " ".join(results)
-
-        return text.strip()
+        fd, path = tempfile.mkstemp(suffix=".png")
+        os.close(fd)
+        try:
+            if not cv2.imwrite(path, image):
+                return ""
+            return self.engine.recognize(path)
+        finally:
+            if os.path.exists(path):
+                os.remove(path)

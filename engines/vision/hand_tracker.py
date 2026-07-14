@@ -68,7 +68,13 @@ class EMAFilter:
 class HandTracker:
     """Convert MediaPipe results into stable, pixel-coordinate Hand objects."""
 
-    def __init__(self):
+    def __init__(self, max_tracking_width: int = 640):
+        if not hasattr(mp, "solutions"):
+            version = getattr(mp, "__version__", "unknown")
+            raise RuntimeError(
+                "This project requires the legacy MediaPipe Hands API. "
+                f"Installed version: {version}. Run: pip install --force-reinstall mediapipe==0.10.21"
+            )
         self.mp_hands = mp.solutions.hands
         self.detector = self.mp_hands.Hands(
             static_image_mode=False,
@@ -82,6 +88,7 @@ class HandTracker:
         self.previous_time: Optional[float] = None
         self.last_hand: Optional[Hand] = None
         self.closed = False
+        self.max_tracking_width = max(0, int(max_tracking_width))
 
     @staticmethod
     def _new_filter():
@@ -92,7 +99,16 @@ class HandTracker:
     def process(self, frame):
         if self.closed:
             return None
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        tracking_frame = frame
+        height, width = frame.shape[:2]
+        if self.max_tracking_width and width > self.max_tracking_width:
+            scale = self.max_tracking_width / width
+            tracking_frame = cv2.resize(
+                frame,
+                (self.max_tracking_width, max(1, round(height * scale))),
+                interpolation=cv2.INTER_AREA,
+            )
+        rgb = cv2.cvtColor(tracking_frame, cv2.COLOR_BGR2RGB)
         rgb.flags.writeable = False
         results = self.detector.process(rgb)
         rgb.flags.writeable = True

@@ -179,7 +179,13 @@ class CanvasView:
     # -------------------------
     # Blending helpers
     # -------------------------
-    def blend(self, base: Optional[np.ndarray], overlay: np.ndarray, mask: Optional[np.ndarray] = None) -> np.ndarray:
+    def blend(
+        self,
+        base: Optional[np.ndarray],
+        overlay: np.ndarray,
+        mask: Optional[np.ndarray] = None,
+        copy_base: bool = True,
+    ) -> np.ndarray:
         """
         Blend overlay onto base and return a new image.
         - base: if None, uses current background_copy()
@@ -193,7 +199,7 @@ class CanvasView:
         if base is None:
             base_img = self.background_copy()
         else:
-            base_img = base.copy()
+            base_img = base.copy() if copy_base else base
 
         if overlay is None:
             return base_img
@@ -234,6 +240,14 @@ class CanvasView:
         w = min(bw, ow)
 
         if h <= 0 or w <= 0:
+            return base_img
+
+        # The live pipeline supplies a fresh writable background and a BGRA
+        # ink layer. A masked copy avoids three full-frame float allocations
+        # while keeping the transparent background untouched.
+        if alpha is not None and not copy_base:
+            mask_region = (alpha[0:h, 0:w] * 255.0).astype(np.uint8)
+            cv2.copyTo(ov[0:h, 0:w], mask_region, base_img[0:h, 0:w])
             return base_img
 
         base_region = base_img[0:h, 0:w].astype(np.float32)

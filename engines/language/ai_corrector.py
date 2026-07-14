@@ -87,9 +87,9 @@ class AICorrector:
             self.available = False
             return
 
-        api_key = os.getenv("GEMINI_API_KEY")
+        api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
         if not api_key:
-            self.logger("[AI] GEMINI_API_KEY not set; AI disabled.")
+            self.logger("[AI] GEMINI_API_KEY or GOOGLE_API_KEY not set; using local cleanup.")
             self.available = False
             return
 

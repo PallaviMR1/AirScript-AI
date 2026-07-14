@@ -32,8 +32,8 @@ class MotionValidator:
     def __init__(
         self,
         min_distance: float = 1.0,
-        max_distance: float = 150.0,
-        max_velocity: float = 6000.0,
+        max_distance: float = 500.0,
+        max_velocity: float = 10000.0,
         tracking_timeout: float = 0.30,
     ):
         self.min_distance = float(min_distance)
